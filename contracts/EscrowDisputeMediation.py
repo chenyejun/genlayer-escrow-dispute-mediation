@@ -30,6 +30,17 @@ responds — silence is judged on the evidence that exists, not
 rewarded with a default win. A dispute is resolved once; there is no
 appeal, and the escrow cannot be cancelled while a dispute is open.
 
+A permanently failing evidence URL cannot stall a dispute. A page
+that returns 4xx or an empty body is recorded as failed evidence for
+that side, and the round judges on the rest of the record — the side
+that supplied the dead link is judged on its statement alone, and a
+bare assertion without evidence behind it does not make a fact true.
+And a dispute still unresolved 24 hours after the response deadline
+can be settled by timeout: anyone may call settle_expired_dispute and
+the locked funds are refunded to the payer in full. Together the two
+bounds mean no party can keep the funds locked indefinitely by
+supplying a dead evidence link.
+
 State machine, per escrow:
 
     FUNDED -> RELEASED (payer releases)
@@ -76,6 +87,16 @@ MAX_EVIDENCE_CHARS = 6000
 # settles the payout. After the deadline the round judges on the
 # record as it stands, so silence cannot stall a dispute forever.
 RESPONSE_WINDOW_SECONDS = u256(86400)
+
+# Grace period after the response deadline, in seconds. A dispute
+# still unresolved once this has passed can be settled by timeout
+# (settle_expired_dispute), refunding the payer in full. The bound is
+# counted from the response deadline, so the longest a dispute can
+# hold funds is the response window plus this grace: 48 hours from
+# the dispute opening. No party can keep the funds locked
+# indefinitely by supplying a dead evidence link or by never calling
+# resolve_dispute.
+SETTLEMENT_GRACE_SECONDS = u256(86400)
 
 ESCROW_FUNDED = "FUNDED"
 ESCROW_RELEASED = "RELEASED"
@@ -133,6 +154,12 @@ class Dispute:
     worker_share: u256
     rationale: str
     resolved: bool
+    # Whether each side's evidence page failed to load when the round
+    # ran (4xx, or an empty body). A failed page is a fact about the
+    # record, not a reason to block resolution: the round judges that
+    # side on its statement alone. False until a round has run.
+    payer_evidence_failed: bool
+    worker_evidence_failed: bool
 
 
 def _fail(prefix: str, detail: str) -> None:
@@ -227,35 +254,43 @@ def _clean_evidence_url(url: str) -> str:
     return text
 
 
-def _fetch_evidence_text(url: str, side: str) -> str:
+def _fetch_evidence_text(url: str, side: str) -> tuple:
     """Fetch one side's evidence page for a mediation round.
 
     Runs inside the leader and inside the validator, so both sides
-    observe the same URL. Failures carry a stable prefix: 429 and 5xx
-    are [TRANSIENT] (worth retrying later), anything else is
-    [EXTERNAL] (the URL itself is wrong). Messages are fixed strings,
-    never built from fetched content, so both consensus sides raise the
-    identical error.
+    observe the same URL. Returns (text, failed): text is the page
+    truncated to MAX_EVIDENCE_CHARS, failed is True when the page
+    could not be loaded at all. A permanently failing page is a fact
+    about the record, not a reason to block the round — a 4xx, or an
+    empty body, records the side's evidence as failed and the judge
+    proceeds on the rest of the record, so a dead link can never stall
+    a dispute forever. Only a host that is temporarily unavailable
+    (429, 5xx) still raises [TRANSIENT]: that failure may clear on
+    retry, and the round writes nothing. Messages are fixed strings,
+    never built from fetched content, so both consensus sides raise
+    the identical error.
     """
     response = gl.nondet.web.get(url)
     if response.status == 429 or response.status >= 500:
         raise gl.vm.UserError("[TRANSIENT] " + side + " evidence host is temporarily unavailable")
     if response.status != 200:
-        raise gl.vm.UserError("[EXTERNAL] " + side + " evidence URL did not return HTTP 200")
+        return ("", True)
     if response.body is None or len(response.body) == 0:
-        raise gl.vm.UserError("[EXTERNAL] " + side + " evidence URL returned an empty body")
+        return ("", True)
     text = response.body.decode("utf-8", errors="replace")
     if len(text) > MAX_EVIDENCE_CHARS:
         text = text[:MAX_EVIDENCE_CHARS]
-    return text
+    return (text, False)
 
 
 def _build_mediation_prompt(
     agreement: str,
     payer_statement: str,
     payer_evidence_text: str,
+    payer_evidence_failed: bool,
     worker_statement: str,
     worker_evidence_text: str,
+    worker_evidence_failed: bool,
 ) -> str:
     """Build the exact prompt both consensus sides run.
 
@@ -264,14 +299,31 @@ def _build_mediation_prompt(
     asks for two booleans only; it never asks for a funding decision,
     because the contract derives the split from the booleans itself.
     A side that submitted nothing is shown as such — silence is a fact
-    about the record, not a default win for either side.
+    about the record, not a default win for either side. A side whose
+    evidence page could not be loaded is shown the same way: the page
+    counts as no evidence for that side, and a bare assertion without
+    evidence behind it does not make a fact true.
     """
     payer_case = payer_statement
     if payer_statement == "":
         payer_case = "(The payer submitted no statement.)"
+    payer_evidence = payer_evidence_text
+    if payer_evidence_failed:
+        payer_evidence = (
+            "(The payer's evidence page could not be loaded: it "
+            "returned an error or was empty. Judge the payer's case "
+            "on the statement alone.)"
+        )
     worker_case = worker_statement
     if worker_statement == "":
         worker_case = "(The worker submitted no statement.)"
+    worker_evidence = worker_evidence_text
+    if worker_evidence_failed:
+        worker_evidence = (
+            "(The worker's evidence page could not be loaded: it "
+            "returned an error or was empty. Judge the worker's case "
+            "on the statement alone.)"
+        )
     return (
         "You are mediating an escrow dispute. A payer locked funds for "
         "a job described in the agreement below. Judge ONLY the "
@@ -286,13 +338,13 @@ def _build_mediation_prompt(
         + payer_case
         + "\n\n"
         "Payer's evidence page:\n"
-        + payer_evidence_text
+        + payer_evidence
         + "\n\n"
         "Worker's statement:\n"
         + worker_case
         + "\n\n"
         "Worker's evidence page:\n"
-        + worker_evidence_text
+        + worker_evidence
         + "\n\n"
         "Return ONLY a JSON object with exactly these fields:\n"
         '{"delivered": true, "met": true, "rationale": "one or two sentences"}.\n'
@@ -301,7 +353,9 @@ def _build_mediation_prompt(
         "was provided meets the agreement as written; a partial "
         "delivery, or a delivery missing a named part of the agreement, "
         "means met is false. A side's bare assertion without evidence "
-        "behind it does not make a fact true. rationale summarizes the "
+        "behind it does not make a fact true. An evidence page that "
+        "could not be loaded counts as no evidence for that side."
+        " rationale summarizes the "
         "judgement in one or two sentences."
     )
 
@@ -375,21 +429,37 @@ def _judge(
     """One full mediation round: fetch the evidence pages, ask the
     model for the two booleans, validate. Shared by leader and
     validator so both sides run byte-identical logic. Returns the
-    agreed facts; the split is derived from them by the caller."""
+    agreed facts plus which sides' evidence pages failed to load;
+    the split is derived from them by the caller. A page that cannot
+    be loaded (4xx, empty body) is recorded as failed evidence for
+    that side and the round proceeds on the rest of the record —
+    only a temporarily unavailable host (429, 5xx) still aborts the
+    round as [TRANSIENT]."""
     payer_text = ""
+    payer_failed = False
     if payer_evidence != "":
-        payer_text = _fetch_evidence_text(payer_evidence, "payer")
+        payer_text, payer_failed = _fetch_evidence_text(payer_evidence, "payer")
     worker_text = ""
+    worker_failed = False
     if worker_evidence != "":
-        worker_text = _fetch_evidence_text(worker_evidence, "worker")
+        worker_text, worker_failed = _fetch_evidence_text(worker_evidence, "worker")
     prompt = _build_mediation_prompt(
-        agreement, payer_statement, payer_text, worker_statement, worker_text
+        agreement,
+        payer_statement,
+        payer_text,
+        payer_failed,
+        worker_statement,
+        worker_text,
+        worker_failed,
     )
     try:
         verdict = gl.nondet.exec_prompt(prompt, response_format="json")
     except Exception as exc:
         _fail(ERR_LLM, "model call failed: " + str(exc))
-    return _validate_verdict(verdict)
+    judged = _validate_verdict(verdict)
+    judged["payer_evidence_failed"] = payer_failed
+    judged["worker_evidence_failed"] = worker_failed
+    return judged
 
 
 def _escrow_to_dict(escrow: Escrow) -> dict:
@@ -423,6 +493,8 @@ def _dispute_to_dict(dispute: Dispute) -> dict:
         "worker_share": dispute.worker_share,
         "rationale": dispute.rationale,
         "resolved": dispute.resolved,
+        "payer_evidence_failed": dispute.payer_evidence_failed,
+        "worker_evidence_failed": dispute.worker_evidence_failed,
         "found": True,
     }
 
@@ -589,6 +661,8 @@ class EscrowDisputeMediation(gl.Contract):
             worker_share=u256(0),
             rationale="",
             resolved=False,
+            payer_evidence_failed=False,
+            worker_evidence_failed=False,
         )
         escrow.status = ESCROW_DISPUTED
 
@@ -628,9 +702,14 @@ class EscrowDisputeMediation(gl.Contract):
         — either the response arrives or the deadline passes first.
         The leader and the validator each fetch both sides'
         evidence and judge the same two facts; the round only finalizes
-        when both booleans match. After consensus, the split is
-        computed by deterministic code from the agreed booleans and
-        paid out immediately. A resolved dispute cannot be reopened.
+        when both booleans match, and when both sides agree on which
+        evidence pages failed to load. A permanently failing evidence
+        page (4xx, empty body) does not block the round: it is
+        recorded as failed evidence for that side and the round judges
+        on the rest of the record, so a dead link can never keep the
+        funds locked. After consensus, the split is computed by
+        deterministic code from the agreed booleans and paid out
+        immediately. A resolved dispute cannot be reopened.
         """
         escrow_id = _as_u256(escrow_id, "escrow id")
         escrow = self._require_escrow(escrow_id)
@@ -706,9 +785,14 @@ class EscrowDisputeMediation(gl.Contract):
             leader = result.calldata
             # Both facts must match exactly. These booleans decide
             # where the money goes, so there is no tolerance here.
+            # The evidence-failure flags must match too: leader and
+            # validator only judged the same record when they
+            # observed the same pages failing to load.
             return (
                 own["delivered"] == leader.get("delivered")
                 and own["met"] == leader.get("met")
+                and own["payer_evidence_failed"] == leader.get("payer_evidence_failed")
+                and own["worker_evidence_failed"] == leader.get("worker_evidence_failed")
             )
 
         verdict = gl.vm.run_nondet_unsafe(leader_fn, validator_fn)
@@ -728,10 +812,62 @@ class EscrowDisputeMediation(gl.Contract):
         dispute.met_agreement = met
         dispute.worker_share = worker_share
         dispute.rationale = str(verdict["rationale"])
+        dispute.payer_evidence_failed = bool(verdict["payer_evidence_failed"])
+        dispute.worker_evidence_failed = bool(verdict["worker_evidence_failed"])
         dispute.resolved_at = _now_seconds()
         dispute.resolved = True
         escrow.status = ESCROW_RESOLVED
         self._pay_split(escrow, worker_share)
+
+    @gl.public.write
+    def settle_expired_dispute(self, escrow_id: u256) -> None:
+        """Settle a dispute by timeout and refund the payer in full.
+
+        Anyone may call this: the caller decides nothing, the clock
+        does. It only opens once the response deadline plus the
+        24-hour settlement grace has passed — 48 hours after the
+        dispute was opened — and the dispute is still unresolved.
+        The locked funds are refunded to the payer in full and the
+        dispute is marked resolved as expired, with a fixed rationale
+        recording why.
+
+        This is the backstop for the case consensus cannot settle:
+        a dispute nobody pursued, or one whose rounds keep failing
+        on transient host errors. It never pays the worker, because
+        no verdict ever found the work delivered: money moves to the
+        worker only by the payer's release or by a consensus verdict.
+        The worker is protected by the grace period — either side can
+        call resolve_dispute at any time after the response deadline,
+        and only after a further 24 hours can anyone settle by
+        timeout instead. Together with failed evidence being a
+        judgeable fact rather than a blocking error, this bounds how
+        long a dispute can hold funds: at most the response window
+        plus the grace, never indefinitely.
+        """
+        escrow_id = _as_u256(escrow_id, "escrow id")
+        escrow = self._require_escrow(escrow_id)
+        if escrow.status != ESCROW_DISPUTED:
+            raise gl.vm.UserError("[EXPECTED] escrow has no open dispute")
+        dispute = self.disputes[escrow_id]
+        if dispute.resolved:
+            raise gl.vm.UserError("[EXPECTED] dispute is already resolved")
+        if _now_seconds() < dispute.response_deadline + SETTLEMENT_GRACE_SECONDS:
+            raise gl.vm.UserError(
+                "[EXPECTED] dispute cannot be settled by timeout before the "
+                "response deadline plus the settlement grace period passes"
+            )
+        dispute.delivered = False
+        dispute.met_agreement = False
+        dispute.worker_share = u256(0)
+        dispute.rationale = (
+            "Dispute settled by timeout: still unresolved 24 hours after "
+            "the response deadline; the locked funds were refunded to "
+            "the payer in full."
+        )
+        dispute.resolved_at = _now_seconds()
+        dispute.resolved = True
+        escrow.status = ESCROW_RESOLVED
+        self._pay_split(escrow, u256(0))
 
     @gl.public.view
     def get_escrow(self, escrow_id: u256) -> dict:

@@ -498,6 +498,109 @@ def test_resolve_refund_when_not_delivered(
     assert contract.get_escrow(escrow_id)["status"] == "RESOLVED"
 
 
+# -- timeout settlement --------------------------------------------------
+
+
+def test_settle_expired_dispute_refunds_payer_after_grace(
+    direct_vm, direct_deploy, direct_alice, direct_bob, direct_charlie
+):
+    """A dispute still unresolved 24 hours after the response
+    deadline can be settled by timeout: anyone may call it, the payer
+    is refunded in full, and the dispute is closed for good."""
+    contract = direct_deploy("contracts/EscrowDisputeMediation.py")
+    direct_vm.warp("2026-11-16T00:00:00Z")
+    # The worker never responds.
+    escrow_id = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_alice,
+        opener_statement="Nothing was delivered.",
+        opener_url=EVIDENCE_NOTHING,
+    )
+
+    # 48 hours after the dispute opened (24h response window + 24h
+    # grace): a stranger settles it by timeout.
+    direct_vm.warp("2026-11-18T00:00:01Z")
+    direct_vm.sender = direct_charlie
+    contract.settle_expired_dispute(escrow_id)
+
+    dispute = contract.get_dispute(escrow_id)
+    assert dispute["resolved"] is True
+    assert dispute["worker_share"] == 0
+    assert dispute["rationale"].startswith("Dispute settled by timeout")
+    assert dispute["resolved_at"] > 0
+    assert contract.get_escrow(escrow_id)["status"] == "RESOLVED"
+
+    # Settling twice is rejected, and so is resolving afterwards.
+    with direct_vm.expect_revert("[EXPECTED] escrow has no open dispute"):
+        contract.settle_expired_dispute(escrow_id)
+    with direct_vm.expect_revert("[EXPECTED] escrow has no open dispute"):
+        contract.resolve_dispute(escrow_id)
+
+    # The same path closes a dispute both sides answered but nobody
+    # resolved: timeout settlement is time-based only.
+    second = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_bob,
+        opener_statement="I delivered the page.",
+        opener_url=EVIDENCE_DELIVERED,
+        responder=direct_alice,
+        responder_statement="The page is not what was agreed.",
+        responder_url="",
+    )
+    direct_vm.warp("2026-11-20T00:00:01Z")
+    direct_vm.sender = direct_bob
+    contract.settle_expired_dispute(second)
+    assert contract.get_dispute(second)["resolved"] is True
+    assert contract.get_dispute(second)["worker_share"] == 0
+    assert contract.get_escrow(second)["status"] == "RESOLVED"
+
+
+def test_settle_expired_dispute_blocked_before_grace(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    """Timeout settlement only opens once the response deadline plus
+    the 24-hour grace has passed. Before that, the dispute must be
+    settled by consensus — the worker's chance to call resolve_dispute
+    is protected."""
+    contract = direct_deploy("contracts/EscrowDisputeMediation.py")
+    direct_vm.warp("2026-11-16T00:00:00Z")
+    escrow_id = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_alice,
+        opener_statement="Nothing was delivered.",
+        opener_url=EVIDENCE_NOTHING,
+    )
+
+    # Inside the response window: blocked.
+    with direct_vm.expect_revert("[EXPECTED] dispute cannot be settled by timeout"):
+        contract.settle_expired_dispute(escrow_id)
+
+    # Just past the response deadline, still inside the grace: blocked.
+    direct_vm.warp("2026-11-17T00:00:01Z")
+    with direct_vm.expect_revert("[EXPECTED] dispute cannot be settled by timeout"):
+        contract.settle_expired_dispute(escrow_id)
+    assert contract.get_dispute(escrow_id)["resolved"] is False
+    assert contract.get_escrow(escrow_id)["status"] == "DISPUTED"
+
+    # One second past the grace: open.
+    direct_vm.warp("2026-11-18T00:00:01Z")
+    contract.settle_expired_dispute(escrow_id)
+    assert contract.get_dispute(escrow_id)["resolved"] is True
+
+
+def test_settle_expired_dispute_rejected_without_dispute(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    contract = direct_deploy("contracts/EscrowDisputeMediation.py")
+    escrow_id = _create(direct_vm, contract, direct_alice, direct_bob)
+
+    # No dispute exists at all.
+    with direct_vm.expect_revert("[EXPECTED] escrow has no open dispute"):
+        contract.settle_expired_dispute(escrow_id)
+    with direct_vm.expect_revert("[EXPECTED] escrow does not exist"):
+        contract.settle_expired_dispute(999)
+
+
 def test_validator_disagrees_when_a_fact_differs(
     direct_vm, direct_deploy, direct_alice, direct_bob
 ):
@@ -522,9 +625,122 @@ def test_validator_disagrees_when_a_fact_differs(
     assert direct_vm.run_validator() is False
 
 
-def test_resolve_fails_cleanly_when_evidence_unreachable(
+def test_resolve_records_failed_evidence_and_settles(
     direct_vm, direct_deploy, direct_alice, direct_bob
 ):
+    """A permanently failing evidence page is a fact about the record,
+    not a reason to block resolution: the round judges on the rest of
+    the record, the failed side is recorded on the dispute, and the
+    funds are settled — never locked by a dead link."""
+    contract = direct_deploy("contracts/EscrowDisputeMediation.py")
+    direct_vm.warp("2026-11-16T00:00:00Z")
+    # The payer opens with a 404 evidence URL; the worker answers
+    # with a good page. The payer's case rests on its statement alone.
+    escrow_id = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_alice,
+        opener_statement="Nothing was delivered.",
+        opener_url=EVIDENCE_NOTHING,
+        responder=direct_bob,
+        responder_statement="It is done.",
+        responder_url=EVIDENCE_DELIVERED,
+    )
+
+    _mock_evidence_status(direct_vm, EVIDENCE_NOTHING, 404)
+    _mock_evidence(direct_vm, EVIDENCE_DELIVERED, PAGE_DELIVERED)
+    _mock_verdict(direct_vm, True, True)
+    _resolve(direct_vm, contract, escrow_id)
+
+    dispute = contract.get_dispute(escrow_id)
+    assert dispute["resolved"] is True
+    assert dispute["payer_evidence_failed"] is True
+    assert dispute["worker_evidence_failed"] is False
+    assert dispute["worker_share"] == 100
+    assert contract.get_escrow(escrow_id)["status"] == "RESOLVED"
+
+    # The other direction: the worker supplies the dead link, so the
+    # worker's claim of delivery stands on its statement alone and
+    # the payer is refunded in full.
+    second = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_bob,
+        opener_statement="I delivered the page.",
+        opener_url=EVIDENCE_DELIVERED,
+        responder=direct_alice,
+        responder_statement="Nothing was delivered.",
+        responder_url="",
+    )
+    direct_vm.clear_mocks()
+    _mock_evidence_status(direct_vm, EVIDENCE_DELIVERED, 404)
+    _mock_verdict(direct_vm, False, False)
+    _resolve(direct_vm, contract, second)
+
+    dispute = contract.get_dispute(second)
+    assert dispute["resolved"] is True
+    assert dispute["worker_evidence_failed"] is True
+    assert dispute["payer_evidence_failed"] is False
+    assert dispute["worker_share"] == 0
+    assert contract.get_escrow(second)["status"] == "RESOLVED"
+
+    # An evidence page that loads but is empty fails the same way.
+    third = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_alice,
+        opener_statement="Nothing was delivered.",
+        opener_url=EVIDENCE_NOTHING,
+    )
+    direct_vm.clear_mocks()
+    direct_vm.warp("2026-11-17T00:00:01Z")
+    _mock_evidence_status(direct_vm, EVIDENCE_NOTHING, 200)
+    _mock_verdict(direct_vm, False, False)
+    _resolve(direct_vm, contract, third)
+
+    dispute = contract.get_dispute(third)
+    assert dispute["resolved"] is True
+    assert dispute["payer_evidence_failed"] is True
+    assert dispute["worker_share"] == 0
+
+
+def test_validator_disagrees_when_evidence_failure_differs(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    """Leader and validator must observe the same pages failing: if
+    the leader saw a 404 where the validator loads the page, the
+    round disagrees and rotates instead of settling on two different
+    records — even when both agree on the two booleans."""
+    contract = direct_deploy("contracts/EscrowDisputeMediation.py")
+    direct_vm.warp("2026-11-16T00:00:00Z")
+    escrow_id = _setup_dispute(
+        direct_vm, contract, direct_alice, direct_bob,
+        opener=direct_alice,
+        opener_statement="Nothing was delivered.",
+        opener_url=EVIDENCE_NOTHING,
+        responder=direct_bob,
+        responder_statement="It is done.",
+        responder_url=EVIDENCE_DELIVERED,
+    )
+
+    _mock_evidence_status(direct_vm, EVIDENCE_NOTHING, 404)
+    _mock_evidence(direct_vm, EVIDENCE_DELIVERED, PAGE_DELIVERED)
+    _mock_verdict(direct_vm, True, True)
+    _resolve(direct_vm, contract, escrow_id)
+
+    # The validator loads the payer's page fine, so its own round
+    # records no failed evidence — the records differ, so it
+    # disagrees even though the two booleans match.
+    direct_vm.clear_mocks()
+    _mock_evidence(direct_vm, EVIDENCE_NOTHING, PAGE_NOTHING)
+    _mock_evidence(direct_vm, EVIDENCE_DELIVERED, PAGE_DELIVERED)
+    _mock_verdict(direct_vm, True, True)
+    assert direct_vm.run_validator() is False
+
+
+def test_resolve_still_transient_on_unavailable_host(
+    direct_vm, direct_deploy, direct_alice, direct_bob
+):
+    """A host that is temporarily unavailable still aborts the round
+    as [TRANSIENT] — that failure may clear on retry, so it is not
+    recorded as failed evidence. Nothing is written."""
     contract = direct_deploy("contracts/EscrowDisputeMediation.py")
     direct_vm.warp("2026-11-16T00:00:00Z")
     escrow_id = _setup_dispute(
@@ -534,22 +750,11 @@ def test_resolve_fails_cleanly_when_evidence_unreachable(
         opener_url=EVIDENCE_NOTHING,
     )
 
-    # The worker never responds, so resolve only after the response
-    # deadline — otherwise the gate, not the evidence fetch, is what
-    # reverts.
+    # Resolve only after the response deadline — otherwise the gate,
+    # not the evidence fetch, is what reverts.
     direct_vm.warp("2026-11-17T00:00:01Z")
 
-    # 404: the URL itself is wrong, no point retrying it.
-    _mock_evidence_status(direct_vm, EVIDENCE_NOTHING, 404)
-    _mock_verdict(direct_vm, False, False)
-    snap = direct_vm.snapshot()
-    with direct_vm.expect_revert("[EXTERNAL]"):
-        contract.resolve_dispute(escrow_id)
-    direct_vm.revert(snap)
-    assert contract.get_dispute(escrow_id)["resolved"] is False
-
     # 429: the host is throttling, worth retrying later.
-    direct_vm.clear_mocks()
     _mock_evidence_status(direct_vm, EVIDENCE_NOTHING, 429)
     _mock_verdict(direct_vm, False, False)
     snap = direct_vm.snapshot()
@@ -557,6 +762,17 @@ def test_resolve_fails_cleanly_when_evidence_unreachable(
         contract.resolve_dispute(escrow_id)
     direct_vm.revert(snap)
     assert contract.get_dispute(escrow_id)["resolved"] is False
+
+    # 500: the host is down, same treatment.
+    direct_vm.clear_mocks()
+    _mock_evidence_status(direct_vm, EVIDENCE_NOTHING, 500)
+    _mock_verdict(direct_vm, False, False)
+    snap = direct_vm.snapshot()
+    with direct_vm.expect_revert("[TRANSIENT]"):
+        contract.resolve_dispute(escrow_id)
+    direct_vm.revert(snap)
+    assert contract.get_dispute(escrow_id)["resolved"] is False
+    assert contract.get_escrow(escrow_id)["status"] == "DISPUTED"
 
 
 def test_resolve_fails_cleanly_when_llm_verdict_malformed(

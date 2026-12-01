@@ -42,7 +42,16 @@ move money by phrasing.
   Runs validator consensus on the dispute and pays the split out
   immediately. Resolution is gated: while the counterparty is still
   awaited inside its 24-hour response window, the call reverts — the
-  opener's case alone never settles the payout.
+  opener's case alone never settles the payout. A permanently failing
+  evidence page (4xx, or an empty body) does not block the round: it
+  is recorded as failed evidence for that side and the round judges
+  on the rest of the record.
+- `settle_expired_dispute` — anyone may call it, once the response
+  deadline plus a 24-hour grace has passed and the dispute is still
+  unresolved. Refunds the payer in full and closes the dispute as
+  expired. This is the backstop that bounds how long a dispute can
+  hold funds: at most 48 hours from the dispute opening, never
+  indefinitely.
 - Views: `get_escrow`, `get_dispute`, `list_escrows`, `stats`.
 
 The split rule, from the two agreed booleans:
@@ -96,6 +105,28 @@ so a payout is never finalized from one side's case while the other
 side is still waiting to be heard, and silence past the deadline
 cannot stall the dispute forever.
 
+Fourth, no failure can lock the funds indefinitely. A permanently
+failing evidence page is a fact about the record, not a blocking
+error: when a side's evidence URL returns 4xx or an empty body, the
+round records that side's evidence as failed
+(`payer_evidence_failed` / `worker_evidence_failed` on the dispute)
+and judges the side on its statement alone — a bare assertion without
+evidence behind it does not make a fact true, so the side that
+supplied the dead link bears the consequence instead of stalling the
+dispute. Only a temporarily unavailable host (429, 5xx) still aborts
+the round as `[TRANSIENT]`, to be retried later. And if a dispute is
+still unresolved 24 hours after the response deadline, anyone may
+call `settle_expired_dispute`: the locked funds are refunded to the
+payer in full and the dispute is closed as expired. The longest a
+dispute can hold funds is therefore the 24-hour response window plus
+the 24-hour grace — 48 hours from the dispute opening. The worker is
+protected by the grace: either side can call `resolve_dispute` at any
+time after the response deadline, and only after a further 24 hours
+can anyone settle by timeout instead. Timeout settlement never pays
+the worker, because no verdict ever found the work delivered: money
+moves to the worker only by the payer's release or by a consensus
+verdict.
+
 ## How the equivalence check works
 
 Resolution runs one consensus round over the same judge code (`_judge`:
@@ -113,7 +144,9 @@ agreed pair of booleans, with the rationale attached for audit.
 `delivered` and `met` to match by plain `==`. These booleans decide
 where the money goes, so there is no tolerance here — unlike a price,
 a judgement about whether work was delivered does not have a natural
-epsilon.
+epsilon. The two evidence-failure flags must match too: leader and
+validator only judged the same record when they observed the same
+pages failing to load.
 
 **Leader failures.** If the leader fails, the validator re-runs the
 judge and compares failure classes: `[EXPECTED]` and `[EXTERNAL]` must
@@ -134,8 +167,8 @@ function, which is the correct tool for two booleans.
 
 | Prefix | Meaning | Examples | Caller should |
 | --- | --- | --- | --- |
-| `[EXPECTED]` | Bad input or invalid state | Zero worker, payer escrowing to themselves, zero value, past deadline, empty agreement, non-payer releasing or cancelling, cancelling before the deadline, a stranger opening a dispute, responding when not awaited, resolving without an open dispute, resolving while the counterparty is still awaited inside its 24-hour response window, a non-HTTP evidence URL | Fix the input or the caller; no retry (for a gated resolve: wait for the response or the deadline) |
-| `[EXTERNAL]` | The outside world is at fault, deterministically | An evidence URL returned 4xx (page gone, moved, or access denied) or an empty body | Fix the evidence URL — the dispute cannot be resolved until the evidence loads; the dispute itself stays open |
+| `[EXPECTED]` | Bad input or invalid state | Zero worker, payer escrowing to themselves, zero value, past deadline, empty agreement, non-payer releasing or cancelling, cancelling before the deadline, a stranger opening a dispute, responding when not awaited, resolving without an open dispute, resolving while the counterparty is still awaited inside its 24-hour response window, settling by timeout before the response deadline plus the 24-hour grace has passed, a non-HTTP evidence URL | Fix the input or the caller; no retry (for a gated resolve: wait for the response or the deadline; for a gated timeout settlement: wait for the grace to pass) |
+| `[EXTERNAL]` | No longer raised by the evidence fetch | — | A permanently failing evidence URL used to raise this and block resolution. It no longer does: a 4xx or an empty body is recorded as failed evidence for that side (`payer_evidence_failed` / `worker_evidence_failed`) and the round judges on the rest of the record. The prefix stays in the error taxonomy only so leader and validator failures can be compared. |
 | `[TRANSIENT]` | The outside world failed, possibly temporarily | An evidence host returned 5xx or 429 | Retry later; nothing was written |
 | `[LLM_ERROR]` | The model answer was unusable | Non-JSON answer, a non-boolean `delivered` or `met`, a missing flag | Retry; the leader rotates, so a persistent failure means the evidence is the problem |
 
@@ -154,8 +187,9 @@ nothing.
 | `open_dispute` | write | `escrow_id: u256`, `statement: str`, `evidence_url: str` (`""` for none) | — |
 | `submit_response` | write | `escrow_id: u256`, `statement: str`, `evidence_url: str` (`""` for none) | — |
 | `resolve_dispute` | write | `escrow_id: u256` | — |
+| `settle_expired_dispute` | write | `escrow_id: u256` | — |
 | `get_escrow` | view | `escrow_id: u256` | Escrow dict |
-| `get_dispute` | view | `escrow_id: u256` | Dispute dict |
+| `get_dispute` | view | `escrow_id: u256` | Dispute dict (includes `payer_evidence_failed` and `worker_evidence_failed`) |
 | `list_escrows` | view | — | `{escrows: [...]}` |
 | `stats` | view | — | `{escrows, open_escrows, resolved_disputes}` |
 
@@ -207,7 +241,11 @@ settles 100% to the worker (fully delivered), and one that settles 0%
 on the explorer match the splits. The 0% dispute also demonstrates
 the response gate: calling `resolve_dispute` before the worker
 responds (and before the 24-hour response deadline) reverts with
-`[EXPECTED]`.
+`[EXPECTED]`. Then run the two recovery cases: a dispute whose
+opener linked a dead evidence URL (404) still resolves, with the
+failed side recorded on the dispute, and a dispute left unresolved
+48 hours after it opened settles by timeout with a full refund to
+the payer.
 
 ## Tests
 
@@ -223,10 +261,16 @@ gate (resolving blocked while the counterparty is still awaited,
 allowed immediately after a response, allowed after the 24-hour
 deadline elapses), the three
 settlement outcomes (100 / 50 / 0), validator disagreement on a
-boolean (via mock swapping between leader and replay), evidence
-unreachable (`[EXTERNAL]` for 404, `[TRANSIENT]` for 429), malformed
+boolean (via mock swapping between leader and replay), failed
+evidence recorded instead of blocking (404 and empty body settle,
+with `payer_evidence_failed` / `worker_evidence_failed` on the
+dispute; validator disagreement when the two sides observe different
+pages failing), transient host failures (`[TRANSIENT]` for 429 and
+5xx), timeout settlement (blocked inside the 24-hour grace, refunds
+the payer in full 48 hours after the dispute opened, rejected
+without a dispute), malformed
 model verdicts (`[LLM_ERROR]`), resolving without a dispute, and all
-views.
+views. 26 tests pass.
 
 Two direct-mode limits shape what is asserted here. Value movement is
 not simulated: `emit_transfer` is a no-op in direct mode, so payouts
@@ -246,7 +290,14 @@ explicitly with `run_validator()` after (re)registering the mocks.
 
 - **No appeal.** A resolved dispute is final. If the evidence was
   incomplete at resolution time, the only remedy is a new escrow — the
-  contract has no path to reopen a settled dispute.
+  contract has no path to reopen a settled dispute. A dispute settled
+  by timeout is final in the same way.
+- **Timeout settlement refunds the payer, never the worker.** If a
+  worker delivered but nobody calls `resolve_dispute` within the
+  24-hour grace after the response deadline, the funds go back to the
+  payer. Either side can call `resolve_dispute` at any time after the
+  response deadline, so a worker who wants a verdict should call it
+  before the grace runs out.
 - **Evidence must be public.** The validators fetch the evidence URLs
   over the public web. A page behind a login, a CAPTCHA, or a private
   link cannot be judged.
